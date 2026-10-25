@@ -1,0 +1,71 @@
+name: MVP tests
+
+on:
+  push:
+    branches: [main, 'feat/mvp-prototype']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+      - name: Compile application
+        run: python -m py_compile app.py
+      - name: Validate seed data and app assumptions
+        run: |
+          python - <<'PY'
+          import csv
+          from pathlib import Path
+          required = {'project_name', 'category', 'purpose', 'status'}
+          path = Path('data/portfolio_seed.csv')
+          with path.open(encoding='utf-8-sig', newline='') as f:
+              reader = csv.DictReader(f)
+              assert reader.fieldnames is not None, 'CSV header missing'
+              assert required.issubset(set(reader.fieldnames)), f'Missing columns: {required - set(reader.fieldnames)}'
+              rows = list(reader)
+          assert len(rows) == 10, f'Expected 10 seed projects, got {len(rows)}'
+          assert all(row.get('status') == 'needs_validation' for row in rows), 'Seed rows must remain marked needs_validation'
+          source = Path('app.py').read_text(encoding='utf-8')
+          for term in ('FACT', 'ASSUMPTION', 'RECOMMENDATION', 'DECISION'):
+              assert term in source, f'Missing decision framework term: {term}'
+          print(f'PASS: {len(rows)} seed rows, required columns, validation status, and decision framework')
+          PY
+      - name: Streamlit HTTP smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          streamlit run app.py --server.headless true --server.address 127.0.0.1 --server.port 8501 --browser.gatherUsageStats false > /tmp/streamlit.log 2>&1 &
+          app_pid=$!
+          cleanup() { kill "$app_pid" 2>/dev/null || true; }
+          trap cleanup EXIT
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:8501/_stcore/health >/tmp/streamlit-health.txt; then
+              echo 'PASS: Streamlit health endpoint responded'
+              cat /tmp/streamlit-health.txt
+              exit 0
+            fi
+            if ! kill -0 "$app_pid" 2>/dev/null; then
+              echo 'Streamlit process exited before health check'
+              cat /tmp/streamlit.log
+              exit 1
+            fi
+            sleep 2
+          done
+          echo 'Streamlit health endpoint timed out'
+          cat /tmp/streamlit.log
+          exit 1
